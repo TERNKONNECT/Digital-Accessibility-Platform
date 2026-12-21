@@ -12,6 +12,10 @@ const logging = process.env.DB_LOGGING === "true" ? console.log : false;
 
 function createSqliteConnection() {
   const storage = process.env.DATABASE_STORAGE || path.join("data", "database.sqlite");
+  if (storage === ":memory:") {
+    // Used by the test suite: a fresh, throwaway database per process.
+    return new Sequelize({ dialect: "sqlite", storage, logging });
+  }
   const resolvedStorage = path.resolve(__dirname, "..", storage);
 
   fs.mkdirSync(path.dirname(resolvedStorage), { recursive: true });

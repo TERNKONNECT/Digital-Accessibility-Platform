@@ -1,106 +1,13 @@
 require("dotenv").config();
-const express = require("express");
-const cors = require("cors");
 const http = require("http");
-const bcrypt = require("bcryptjs");
-const url = require("url");
-const { sequelize, User, IntegrationPin, UsageLog, ChromeIntegration, ChromeProfile, WidgetSite, Subscription } = require("./models");
-
 const path = require("path");
-const app = express();
+const fs = require("fs");
+const app = require("./app");
+const { sequelize } = require("./models");
+
 const server = http.createServer(app);
-const allowedOrigins = process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(",") : ["*"];
-app.use(cors({
-  origin: function (origin, callback) {
-    // Allow if no origin (server-to-server), if wildcard is set, if exactly matches an allowed origin, 
-    // or if the request is coming from a Chrome extension.
-    if (!origin || allowedOrigins.includes("*") || allowedOrigins.includes(origin) || origin.startsWith("chrome-extension://")) {
-      callback(null, true);
-    } else {
-      callback(new Error("Not allowed by CORS"));
-    }
-  },
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Origin", "X-Requested-With", "Content-Type", "Accept", "Authorization"],
-  credentials: true
-}));
-app.use(express.json({
-  limit: "50mb",
-  verify: (req, res, buf) => {
-    req.rawBody = buf;
-  }
-}));
-app.use("/extension", express.static(path.join(__dirname, "../../new-chrome-extension")));
-
-
-// Basic health check
-app.get("/health", (req, res) => res.json({ status: "ok" }));
-
-const authRoutes = require("./routes/auth");
-const pinRoutes = require("./routes/pin");
-const toolsRoutes = require("./routes/tools");
-const statsRoutes = require("./routes/stats");
-const platformRoutes = require("./routes/platform");
-const usageRoutes = require("./routes/usage");
-
-const swaggerUi = require("swagger-ui-express");
-const swaggerDocument = require("./swagger.json");
-
-app.use("/api/auth", authRoutes);
-app.use("/api/pin", pinRoutes);
-app.use("/api/tools", toolsRoutes);
-app.use("/api/stats", statsRoutes);
-app.use("/api/platform", platformRoutes);
-app.use("/api/usage", usageRoutes);
-
-// Swagger Documentation (using CDNs to prevent blank pages on Vercel)
-const CSS_URL = "https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/4.3.0/swagger-ui.min.css";
-app.use(
-  "/docs",
-  swaggerUi.serve,
-  swaggerUi.setup(swaggerDocument, {
-    customCssUrl: CSS_URL,
-    customJs: [
-      "https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/4.3.0/swagger-ui-bundle.js",
-      "https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/4.3.0/swagger-ui-standalone-preset.js",
-    ],
-  })
-);
-
-// Landing Page
-app.get("/", (req, res) => {
-  res.send(`
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>TernKonnect API</title>
-      <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; background-color: #f4f4f5; margin: 0; }
-        .container { text-align: center; background: white; padding: 3rem; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1); }
-        h1 { color: #18181b; margin-bottom: 0.5rem; }
-        p { color: #71717a; margin-bottom: 2rem; }
-        .btn { background-color: #0ea5e9; color: white; padding: 0.75rem 1.5rem; border-radius: 6px; text-decoration: none; font-weight: 500; transition: background-color 0.2s; }
-        .btn:hover { background-color: #0284c7; }
-      </style>
-    </head>
-    <body>
-      <div class="container">
-        <h1>🚀 API is Live</h1>
-        <p>TernKonnect Digital Accessibility Platform API is running successfully.</p>
-        <a href="/docs" class="btn">View API Documentation</a>
-      </div>
-    </body>
-    </html>
-  `);
-});
-
 const PORT = process.env.PORT || 9001;
 
-
-
-const fs = require("fs");
 const seedPath = path.join(__dirname, "seed.js");
 let seedDatabase = null;
 if (fs.existsSync(seedPath)) {
@@ -117,7 +24,12 @@ sequelize.sync()
       // Update legacy "paid" status to "successful" via raw query to bypass model enum validation
       await sequelize.query("UPDATE PaymentHistories SET status = 'successful' WHERE status = 'paid';").catch(() => {});
 
-      const plans = await SubscriptionPlan.findAll();
+      // The kobo -> naira conversion below is NOT idempotent: it divides any
+      // amount over 1000 by 100 on every boot, so a real ₦10,000 plan created
+      // after the first migration would silently become ₦100 on the next cold
+      // start. It only runs when explicitly requested for a one-off migration.
+      const runAmountMigration = process.env.RUN_NGN_AMOUNT_MIGRATION === "true";
+      const plans = runAmountMigration ? await SubscriptionPlan.findAll() : [];
       for (const plan of plans) {
         let updatedAmount = plan.amount;
         if (plan.amount > 1000) {
@@ -125,7 +37,7 @@ sequelize.sync()
         }
         await plan.update({ currency: "NGN", amount: updatedAmount });
       }
-      const payments = await PaymentHistory.findAll();
+      const payments = runAmountMigration ? await PaymentHistory.findAll() : [];
       for (const p of payments) {
         let updatedAmount = p.amount;
         if (p.amount > 1000) {
@@ -133,7 +45,7 @@ sequelize.sync()
         }
         await p.update({ currency: "NGN", amount: updatedAmount });
       }
-      console.log("Database migration to NGN & Naira complete.");
+      if (runAmountMigration) console.log("Database migration to NGN & Naira complete.");
 
       // Heal orphaned subscriptions where planId is null but plan matches an active SubscriptionPlan name
       const activePlans = await SubscriptionPlan.findAll({ where: { status: "active" } });
@@ -157,6 +69,9 @@ sequelize.sync()
         durationSeconds: { type: DataTypes.FLOAT, defaultValue: 0 },
         toolCallCount: { type: DataTypes.INTEGER, defaultValue: 0 },
         audioSeconds: { type: DataTypes.FLOAT, defaultValue: 0 },
+        // Idempotency key from the Intelligence service (session_id:seq), so a
+        // retried usage report is stored once.
+        reportId: { type: DataTypes.STRING, allowNull: true },
       };
       for (const [name, def] of Object.entries(newColumns)) {
         await qi.addColumn("UsageLogs", name, def).catch(() => {});

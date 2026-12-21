@@ -1,5 +1,6 @@
 const express = require("express");
 const bcrypt = require("bcryptjs");
+const { randomDigits } = require("../lib/security");
 const crypto = require("crypto");
 const { User, IntegrationPin, UsageLog, Tool, Subscription } = require("../models");
 const authenticateToken = require("../middleware/authenticate");
@@ -26,7 +27,7 @@ router.post("/:id/generate-pin", authenticateToken, async (req, res) => {
     if (!tool) return res.status(404).json({ error: "Tool not found" });
 
     // Generate a random 6-digit PIN
-    const plainPin = Math.floor(100000 + Math.random() * 900000).toString();
+    const plainPin = randomDigits(6);
     const hashedPin = await bcrypt.hash(plainPin, 10);
 
     const pin = await IntegrationPin.create({

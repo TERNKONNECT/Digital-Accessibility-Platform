@@ -5,13 +5,14 @@ const crypto = require("crypto");
 const { User, Organization, ChromeIntegration, Subscription } = require("../models");
 const { verificationOtpEmailTemplate, passwordResetEmailTemplate, sendEmail } = require("../config/email.js");
 const authenticateToken = require("../middleware/authenticate");
+const { randomDigits, selfServiceRole, exposeSecretsInResponses } = require("../lib/security");
 
 const router = express.Router();
 
 const hashValue = (value) => crypto.createHash("sha256").update(value).digest("hex");
 const normalizeEmail = (email) => email.toLowerCase().trim();
 const tokenExpiry = (minutes) => new Date(Date.now() + minutes * 60 * 1000);
-const generateOtp = () => Math.floor(100000 + Math.random() * 900000).toString();
+const generateOtp = () => randomDigits(6);
 
 async function sendVerificationEmail(user) {
   const otp = generateOtp();
@@ -29,7 +30,9 @@ async function sendVerificationEmail(user) {
     console.warn(`Verification OTP for ${user.email}: ${otp}`);
   }
 
-  return { otp, skipped: Boolean(emailResult?.skipped) };
+  // `skipped` means no email transport is configured. The OTP is only ever
+  // returned to the HTTP caller outside production (see exposeSecretsInResponses).
+  return { otp, skipped: Boolean(emailResult?.skipped) && exposeSecretsInResponses() };
 }
 
 async function sendPasswordResetEmail(user, otp) {
@@ -42,7 +45,11 @@ async function sendPasswordResetEmail(user, otp) {
 
 router.post("/register", async (req, res) => {
   try {
-    const { name, email, password, role, organizationName } = req.body;
+    const { name, email, password, organizationName } = req.body;
+    if (!name || !email || !password) return res.status(400).json({ error: "name, email and password are required" });
+    // Never trust a role from the request body: self sign-up can only create
+    // solo users or org admins. superadmin is granted by invitation only.
+    const role = selfServiceRole(req.body.role);
 
     const normalizedEmail = normalizeEmail(email);
     const existingUser = await User.findOne({ where: { email: normalizedEmail } });
@@ -73,7 +80,7 @@ router.post("/register", async (req, res) => {
       name,
       email: normalizedEmail,
       password: hashedPassword,
-      role: role || "solo",
+      role,
       organizationId,
       emailVerified: false,
     });
@@ -133,8 +140,11 @@ router.post("/resend-verification", async (req, res) => {
 router.post("/login", async (req, res) => {
   try {
     const { email, password } = req.body;
+    if (!email || !password) return res.status(400).json({ error: "Email and password are required" });
     const user = await User.findOne({ where: { email: normalizeEmail(email) } });
-    if (!user) return res.status(404).json({ error: "User not found" });
+    // Same answer for "no such user" and "wrong password", so the login form
+    // can't be used to discover which emails have accounts.
+    if (!user) return res.status(401).json({ error: "Invalid credentials" });
     if (user.status === "suspended") return res.status(403).json({ error: "Account suspended" });
 
     if (!user.emailVerified) return res.status(403).json({ error: "Please verify your email address before logging in." });
