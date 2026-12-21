@@ -1,6 +1,7 @@
 const express = require("express");
 const { IntegrationPin, User } = require("../models");
 const bcrypt = require("bcryptjs");
+const { randomDigits } = require("../lib/security");
 
 const router = express.Router();
 
@@ -10,7 +11,7 @@ const authenticate = require("../middleware/authenticate");
 router.post("/generate", authenticate, async (req, res) => {
   try {
     // Generate a random 6-digit pin
-    const rawPin = Math.floor(100000 + Math.random() * 900000).toString();
+    const rawPin = randomDigits(6);
     const hashedPin = await bcrypt.hash(rawPin, 10);
 
     const pin = await IntegrationPin.create({

@@ -3,6 +3,7 @@ const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const { Op } = require("sequelize");
 const authenticateToken = require("../middleware/authenticate");
+const { randomDigits, secureCompare } = require("../lib/security");
 const { adminInvitePasswordEmailTemplate, sendEmail } = require("../config/email.js");
 const {
   User,
@@ -49,7 +50,17 @@ const DEFAULT_PLANS = [
 ];
 
 function code(prefix) {
-  return `${prefix}-${Math.floor(100000 + Math.random() * 900000)}`;
+  // CSPRNG, not Math.random(): these codes are the only secret the extension
+  // and widget present. See IMPROVEMENT_PLAN.md for lengthening them.
+  return `${prefix}-${randomDigits(6)}`;
+}
+
+// The owner of a profile is the user on its integration (trial profiles have
+// none). The role enum has no "admin"; superadmins may manage any profile.
+function canManageProfile(user, profile) {
+  if (user.role === "superadmin") return true;
+  const ownerId = profile.integration?.userId ?? profile.userId;
+  return Boolean(ownerId) && ownerId === user.id;
 }
 
 function generateTempPassword() {
@@ -440,6 +451,9 @@ router.post("/chrome/log-activity", async (req, res) => {
 
 router.get("/chrome/profiles/:id/activities", authenticateToken, async (req, res) => {
   try {
+    const profile = await ChromeProfile.findByPk(req.params.id, { include: [{ model: ChromeIntegration, as: "integration" }] });
+    if (!profile) return res.status(404).json({ error: "Chrome profile not found" });
+    if (!canManageProfile(req.user, profile)) return res.status(403).json({ error: "Access denied" });
     const activities = await ChromeProfileActivity.findAll({
       where: { chromeProfileId: req.params.id },
       order: [["createdAt", "DESC"]],
@@ -697,11 +711,22 @@ router.delete("/admin/plans/:id", authenticateToken, async (req, res) => {
 const fs = require("fs");
 const path = require("path");
 
+// Dev-only helper for generate_icons.html: writes icon PNGs into the sibling
+// extension folder. It writes to disk and takes no auth, so it does not exist
+// in production, and `size` is whitelisted so it can't name another path.
+const ICON_SIZES = new Set(["16", "32", "48", "128"]);
 router.post("/chrome/save-icons", async (req, res) => {
   try {
+    if (process.env.NODE_ENV === "production") return res.status(404).json({ error: "Not found" });
     const { size, dataUrl } = req.body;
     if (!size || !dataUrl) {
       return res.status(400).json({ error: "size and dataUrl are required" });
+    }
+    if (!ICON_SIZES.has(String(size))) {
+      return res.status(400).json({ error: "size must be one of 16, 32, 48, 128" });
+    }
+    if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/png;base64,")) {
+      return res.status(400).json({ error: "dataUrl must be a PNG data URL" });
     }
 
     const base64Data = dataUrl.replace(/^data:image\/png;base64,/, "");
@@ -832,7 +857,13 @@ router.post("/payment/initiate", authenticateToken, async (req, res) => {
     const plan = await SubscriptionPlan.findByPk(planId);
     if (!plan) return res.status(404).json({ error: "Subscription plan not found" });
 
-    const paystackSecret = process.env.PAYSTACK_SECRET_KEY || "sk_test_placeholder_key";
+    // Fail closed: with no secret configured nobody can produce a valid
+    // signature, so a hardcoded fallback would let anyone forge payments.
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
+    if (!paystackSecret) {
+      console.error("[Webhook] PAYSTACK_SECRET_KEY is not set; rejecting webhook");
+      return res.status(503).send("Webhook not configured");
+    }
 
     // Call Paystack Transaction Initialize API
     const paystackRes = await fetch("https://api.paystack.co/transaction/initialize", {
@@ -960,6 +991,9 @@ router.get("/payment/verify/:reference", authenticateToken, async (req, res) => 
     const { reference } = req.params;
     const payment = await PaymentHistory.findOne({ where: { reference } });
     if (!payment) return res.status(404).json({ error: "Payment record not found" });
+    if (payment.userId !== req.user.id && req.user.role !== "superadmin") {
+      return res.status(404).json({ error: "Payment record not found" });
+    }
 
     // Transition from initiated -> pending if the frontend hits this endpoint
     if (payment.status === "initiated") {
@@ -993,14 +1027,20 @@ router.post("/payment/webhook", async (req, res) => {
       return res.status(400).send("Signature missing");
     }
 
-    const paystackSecret = process.env.PAYSTACK_SECRET_KEY || "sk_test_placeholder_key";
+    // Fail closed: with no secret configured nobody can produce a valid
+    // signature, so a hardcoded fallback would let anyone forge payments.
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
+    if (!paystackSecret) {
+      console.error("[Webhook] PAYSTACK_SECRET_KEY is not set; rejecting webhook");
+      return res.status(503).send("Webhook not configured");
+    }
 
     // Verify raw body signature
     const hash = crypto.createHmac("sha512", paystackSecret)
       .update(req.rawBody || JSON.stringify(req.body))
       .digest("hex");
 
-    if (hash !== signature) {
+    if (!secureCompare(hash, String(signature))) {
       console.warn("[Webhook] Invalid signature detected");
       return res.status(401).send("Invalid signature");
     }
@@ -1053,7 +1093,7 @@ router.patch("/chrome-profile/:id/status", authenticateToken, async (req, res) =
     if (!profile) return res.status(404).json({ error: "Chrome profile not found" });
 
     // Security check: ensure user owns the integration
-    if (profile.integration.userId !== req.user.id && req.user.role !== "admin") {
+    if (!canManageProfile(req.user, profile)) {
       return res.status(403).json({ error: "Access denied" });
     }
 
@@ -1076,7 +1116,7 @@ router.delete("/chrome-profile/:id", authenticateToken, async (req, res) => {
     const profile = await ChromeProfile.findByPk(id, { include: [{ model: ChromeIntegration, as: "integration" }] });
     if (!profile) return res.status(404).json({ error: "Chrome profile not found" });
 
-    if (profile.integration.userId !== req.user.id && req.user.role !== "admin") {
+    if (!canManageProfile(req.user, profile)) {
       return res.status(403).json({ error: "Access denied" });
     }
 
@@ -1103,7 +1143,7 @@ router.patch("/widget/:id/status", authenticateToken, async (req, res) => {
     const widget = await WidgetSite.findByPk(id);
     if (!widget) return res.status(404).json({ error: "Widget not found" });
 
-    if (widget.userId !== req.user.id && req.user.role !== "admin") {
+    if (widget.userId !== req.user.id && req.user.role !== "superadmin") {
       return res.status(403).json({ error: "Access denied" });
     }
 
@@ -1126,7 +1166,7 @@ router.delete("/widget/:id", authenticateToken, async (req, res) => {
     const widget = await WidgetSite.findByPk(id);
     if (!widget) return res.status(404).json({ error: "Widget not found" });
 
-    if (widget.userId !== req.user.id && req.user.role !== "admin") {
+    if (widget.userId !== req.user.id && req.user.role !== "superadmin") {
       return res.status(403).json({ error: "Access denied" });
     }
 
@@ -1140,3 +1180,4 @@ router.delete("/widget/:id", authenticateToken, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.canManageProfile = canManageProfile;
